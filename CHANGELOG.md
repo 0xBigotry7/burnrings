@@ -11,6 +11,11 @@ the version links below resolve once their tags are pushed.
 
 ## [Unreleased]
 
+### Changed
+
+- **Sources** says so when `USAGE_HUB_DISABLE_PROVIDERS` in `~/.usage-hub/env`
+  keeps a source off. Its switch could be turned on there, and nothing happened.
+
 ### Fixed
 
 - In a narrow window the period buttons beside **Trend of what is left** no longer

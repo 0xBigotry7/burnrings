@@ -21,10 +21,28 @@ struct SourceStatus: Decodable, Identifiable {
     let fields: [Field]
     let version: String?
     var update: ToolUpdate? = nil
+    // Named in USAGE_HUB_DISABLE_PROVIDERS, which comes before any choice here.
+    // `found` is whether the source would be read otherwise.
+    var pinnedOff: Bool? = nil
+    var found: Bool? = nil
 
     func value(_ key: String) -> String? { fields.first { $0.key == key }?.value }
     var executable: Field? { fields.first { $0.key.hasSuffix("_BIN") && $0.value != nil } }
 }
+
+// Why a source stays off that the settings file names, and what to do about it.
+// The collector reads that file again before each round. Fable goes with Claude,
+// so there may be nothing of its own to take off that list.
+func pinnedOffNote(_ source: SourceSetup, _ statuses: [String: SourceStatus]) -> String? {
+    guard let status = statuses[source.id], status.pinnedOff == true else { return nil }
+    if source.id == "claude-fable", statuses["claude"]?.pinnedOff == true { return fableGoesWithClaude }
+    let reason = tr("USAGE_HUB_DISABLE_PROVIDERS in ~/.usage-hub/env keeps %@ off, whatever is chosen here.", source.title)
+    // Muse also has a line for its app alone, with nothing to read.
+    guard status.found == true else { return reason }
+    return reason + "\n" + tr("Take “%@” off that list, and it is read again within about a minute.", source.id)
+}
+
+private var fableGoesWithClaude: String { tr("Fable is read with Claude’s account query, so it stops when that does.") }
 
 // A change in a source's state, from the `[source]` lines of the collector log.
 struct SourceEvent: Identifiable, Sendable {
@@ -428,6 +446,7 @@ struct SourcesPage: View {
     static func isInUse(_ source: SourceSetup, choice: ConnectionChoice?, status: SourceStatus?,
                         logs: Set<String>, hasReading: Bool, justSwitchedOff: Bool = false) -> Bool {
         if justSwitchedOff { return true }
+        if status?.pinnedOff == true { return status?.found == true }
         guard choice?.mode != "off", status?.mode != "off" || choice?.mode == "on" else { return false }
         if let choice, choice.mode == "on" || !choice.accounts.isEmpty || choice.method != "default" ||
             choice.values.values.contains(where: { !$0.isEmpty }) { return true }
@@ -437,7 +456,8 @@ struct SourcesPage: View {
     }
 
     private func inUse(_ source: SourceSetup) -> Bool {
-        if source.id == "muse", mode(source.id) != "off",
+        // Its app is reason enough for a line, also where the settings file keeps it off.
+        if source.id == "muse", mode(source.id) != "off" || pinnedOff(source.id) && preferences.choices.sources[source.id]?.mode != "off",
            preferences.choices.shortcuts["muse"] == true ||
             NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.meta.endo") != nil { return true }
         let logsOnly = source.fields.allSatisfy { $0.kind == "directory" }
@@ -455,10 +475,12 @@ struct SourcesPage: View {
         return claude.mode == "off" || ["passive", "hybrid"].contains(claude.method)
     }
 
+    private func pinnedOff(_ id: String) -> Bool { model.statuses[id]?.pinnedOff == true }
+
     // What the switch shows: the choice made here, else what the collector does on
     // its own.
     private func mode(_ id: String) -> String {
-        if blockedByClaude(id) { return "off" }
+        if pinnedOff(id) || blockedByClaude(id) { return "off" }
         return preferences.choices.sources[id]?.mode ?? model.statuses[id]?.mode ?? "auto"
     }
 
@@ -474,7 +496,7 @@ struct SourcesPage: View {
             sourceGroup(keyed, tr("API keys"), tr("Read with a key. OpenCode Go can also use OpenCode's own sign-in."))
             manualGroup
             let idle = preferences.catalog.filter { !inUse($0) }
-            let further = commandLines.filter { NewAccount.isPossible($0.id) && inUse($0) }
+            let further = commandLines.filter { NewAccount.isPossible($0.id) && inUse($0) && !pinnedOff($0.id) }
             if !idle.isEmpty || !further.isEmpty {
                 Menu {
                     if !further.isEmpty {
@@ -495,6 +517,12 @@ struct SourcesPage: View {
         }
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { width = $0 }
         .task { await model.check() }
+        // A source taken off the settings file's list is read again with the next
+        // round. Its line follows then, not at the next visit.
+        .onChange(of: store.lastUpdated) {
+            guard model.statuses.values.contains(where: { $0.pinnedOff == true }) else { return }
+            Task { await model.lookForUpdates(after: 0) }
+        }
         .onChange(of: store.requestedSignIn, initial: true) {
             guard let card = store.requestedSignIn else { return }
             store.requestedSignIn = nil
@@ -684,7 +712,9 @@ struct SourcesPage: View {
 
     // The same for one account, from its reading or the lack of one.
     private func condition(_ source: SourceSetup, _ provider: UsageProvider?) -> Condition {
-        if mode(source.id) == "off" { return Condition(color: Color.secondary.opacity(0.4), text: tr("Off")) }
+        if mode(source.id) == "off" {
+            return Condition(color: Color.secondary.opacity(0.4), text: tr(pinnedOff(source.id) ? "Off in ~/.usage-hub/env" : "Off"))
+        }
         let isCommandLine = source.fields.contains { $0.kind == "executable" } && preferences.choices.sources[source.id]?.method != "passive"
         guard let provider else {
             if store.lastUpdated == nil {
@@ -785,8 +815,9 @@ struct SourcesPage: View {
                 }
                 Toggle(title, isOn: Binding(get: { mode(source.id) != "off" }, set: { turn(source.id, on: $0) }))
                     .toggleStyle(.switch).controlSize(.mini).labelsHidden()
-                    .disabled(blockedByClaude(source.id))
-                    .help(blockedByClaude(source.id) ? tr("Fable is read with Claude’s account query, so it stops when that does.") : tr("Collect and show %@", title))
+                    .disabled(pinnedOff(source.id) || blockedByClaude(source.id))
+                    .help(pinnedOffNote(source, model.statuses)
+                          ?? (blockedByClaude(source.id) ? fableGoesWithClaude : tr("Collect and show %@", title)))
                 Button {
                     withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { expanded = isOpen ? nil : source.id }
                 } label: {
@@ -874,6 +905,9 @@ struct SourcesPage: View {
         + (provider?.source.map { [(tr("Read through"), trCollectorMessage($0))] } ?? [])
         let events = model.events[source.id] ?? []
         return VStack(alignment: .leading, spacing: 9) {
+            if let note = pinnedOffNote(source, model.statuses) {
+                Text(note).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+            }
             if !rows.isEmpty {
                 Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
                     ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
@@ -907,10 +941,10 @@ struct SourcesPage: View {
             }
             accounts(source, status: status)
             HStack(spacing: 8) {
-                if signInCommand(source.id, status) != nil, preferences.choices.sources[source.id]?.method != "passive", !blockedByClaude(source.id) {
+                if signInCommand(source.id, status) != nil, preferences.choices.sources[source.id]?.method != "passive", !blockedByClaude(source.id), !pinnedOff(source.id) {
                     signInButton(source, status: status, title: tr("How to sign in…"))
                 }
-                if NewAccount.isPossible(source.id) {
+                if NewAccount.isPossible(source.id), !pinnedOff(source.id) {
                     Button(tr("Add account…")) { adding = source }
                 }
                 Button(tr("Check again")) { Task { await store.refresh(collect: true); await model.check() } }
@@ -1161,6 +1195,10 @@ struct SourceEditor: View {
                 }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
+                        if let note = pinnedOffNote(source, status) {
+                            Text(note).font(.caption).foregroundStyle(warningText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                         Text(tr(source.help)).font(.caption).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         ForEach(source.fields.filter(showField)) { field in fieldView(field) }
@@ -1255,7 +1293,7 @@ struct SourceEditor: View {
         case "grok": local = "Grok Bot · weekly-usage.cache"
         default: local = source.title + " · JSON"
         }
-        let note = source.id == "claude" ? " " + tr("Fable is read with Claude’s account query, so it stops when that does.") : ""
+        let note = source.id == "claude" ? " " + fableGoesWithClaude : ""
         switch draft.method {
         case "passive": return local + " — " + tr("Read local data only, even on refresh.") + note
         case "hybrid": return local + " — " + tr("Query the account only if local data is missing or stale.") + note
@@ -1279,7 +1317,9 @@ struct SourceEditor: View {
             saved()
             working = false
             let provider = store.providers.first { $0.id == source.id || $0.id == source.id + "--local" }
-            if let provider, provider.state == "ready" {
+            if status[source.id]?.pinnedOff == true {
+                result = tr("Off in ~/.usage-hub/env")
+            } else if let provider, provider.state == "ready" {
                 result = "✓ " + tr("Connected · %@", provider.updatedDate.map(freshnessText) ?? tr("Working"))
             } else if let provider {
                 result = provider.message.map(trCollectorMessage) ?? tr("Connection error")

@@ -357,6 +357,29 @@ test("one source with a bad entry says so on its card, and the others are still 
   assert.match(listed.find(({ id }) => id === "grok").problem, /"method"/);
 });
 
+test("the inventory says that the settings file keeps a source off, and whether it would be read otherwise", async t => {
+  const HOME = await folder(t);
+  for (const path of [".kimi-code/sessions", ".local/share/opencode/storage/message/ses_1"]) await mkdir(join(HOME, path), { recursive: true });
+  const env = { HOME, USAGE_HUB_DISABLE_PROVIDERS: "kimi, claude,muse", USAGE_HUB_CLAUDE_BIN: process.execPath };
+  const listed = async sources => new Map((await describeSources({ sources }, env, { ask: forbidden })).map(source => [source.id, source]));
+  const plain = await listed({});
+  const state = (found, id) => [found.get(id).mode, found.get(id).pinnedOff, found.get(id).found];
+  assert.deepEqual(state(plain, "kimi"), ["off", true, true]);
+  assert.deepEqual(state(plain, "claude-fable"), ["off", true, true], "it goes with Claude");
+  assert.deepEqual(state(plain, "muse"), ["off", true, false], "nothing of it is here");
+  assert.deepEqual(state(plain, "codex"), ["auto", undefined, undefined]);
+  // No choice in the app comes before the file, and none is hidden by it.
+  const chosen = await listed({ muse: { mode: "on" }, kimi: { mode: "off" } });
+  assert.deepEqual(state(chosen, "muse"), ["off", true, true]);
+  assert.deepEqual(state(chosen, "kimi"), ["off", true, false]);
+  // Without a key the Go plan is asked about through OpenCode, so taking it
+  // off the list brings nothing as long as OpenCode is on it.
+  for (const [list, found] of [["opencode-go", true], ["opencode-go,opencode-local", false]]) {
+    env.USAGE_HUB_DISABLE_PROVIDERS = list;
+    assert.deepEqual(state(await listed({}), "opencode-go"), ["off", true, found], list);
+  }
+});
+
 test("passive Claude honors custom clock, future snapshots fail freshness, and Grok cache rejects non-positive timestamps", async (t) => {
   const dir = await folder(t);
   const file = join(dir, "quota.json");

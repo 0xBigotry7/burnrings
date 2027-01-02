@@ -423,7 +423,9 @@ enables the selected adapter and displays its supported connection fields.
 Select a local CLI, a client profile or snapshot, or enter a provider API
 key as indicated. Sign in using the corresponding provider app or CLI first
 when its adapter requires a signed-in session. This dashboard does not
-perform those sign-ins. Off skips the adapter.
+perform those sign-ins. Off skips the adapter. A source named in
+[`USAGE_HUB_DISABLE_PROVIDERS`](../../docs/configuration.md#disabling-specific-providers)
+stays off whatever you choose here, and its line says so.
 
 Gemini and Muse launchers are independent opt-ins for installed apps.
 A Muse manual snapshot is a separate source. The optional Claude per-model

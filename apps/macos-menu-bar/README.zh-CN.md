@@ -312,7 +312,9 @@ Codex、Claude Code、Kimi Code、Antigravity、OpenCode、Gemini CLI、Qwen Cod
 均支持从本机日志统计 Token。Gemini CLI 可读取旧会话。BurnBoard 默认只列出有本机会话或已保存统计的工具，也支持读取 ZCode v2 的本机用量数据库。可在「添加来源」中手动选择其他支持的工具。仅有 Token 日志时无法确定剩余额度。Grok Bot 的个人周额度可直接读取本机缓存。
 选择**开**会启用相应的采集器，并显示它支持的连接项。按提示选择本机的命令行
 工具、客户端配置目录或快照文件，或填写服务商的 API key。需要登录的来源，请先在
-对应的应用或命令行工具里登录，本应用不代办登录。关则跳过该来源。
+对应的应用或命令行工具里登录，本应用不代办登录。关则跳过该来源。写进
+[`USAGE_HUB_DISABLE_PROVIDERS`](../../docs/configuration.md#disabling-specific-providers)
+名单的来源始终停用，在这里怎么选都不会生效，它那一行会写明原因。
 
 Gemini 和 Muse 的快捷入口各自独立开启，用来打开已安装的应用。Muse 的手填快照是
 另一个来源。Claude 分模型限额的读取是可选的，需要账号本身会报告这道限额。一张

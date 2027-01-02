@@ -372,14 +372,19 @@ export function mayAskOpenCode(desktop, env) {
     !parseProviderList(env, "USAGE_HUB_DISABLE_PROVIDERS")?.has("opencode-local");
 }
 
+// Left out by name in the settings file, which no switch of the app overrides.
+export function isPinnedOff(id, env = process.env) {
+  const disabled = parseProviderList(env, "USAGE_HUB_DISABLE_PROVIDERS");
+  return Boolean(disabled?.has(id) || disabled?.has(accountOwner(id)));
+}
+
 const isDetectedOnly = (id, env) =>
   id === "opencode-go" && !env.OPENCODE_GO_API_KEY?.trim() && !parseProviderList(env, "USAGE_HUB_PROVIDERS");
 // Whether a source is read, by its own switch, the lists above or an
 // extra account, which is read even when the default one is not there.
 export function isCollected(id, desktop, env = process.env) {
   const { mode } = sourceConfiguration(id, desktop, env);
-  const disabled = parseProviderList(env, "USAGE_HUB_DISABLE_PROVIDERS");
-  if (mode === "off" || disabled?.has(id) || disabled?.has(accountOwner(id))) return false;
+  if (mode === "off" || isPinnedOff(id, env)) return false;
   return mode === "on" || extraAccounts(id, desktop).length > 0 ||
     (enabledAdapters(env).some((adapter) => adapter.id === id) &&
       (!isDetectedOnly(id, env) || mayAskOpenCode(desktop, env)));
