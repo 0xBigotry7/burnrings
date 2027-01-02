@@ -3191,11 +3191,20 @@ private struct PlanDetail: View {
     private func section<Accessory: View, Content: View>(
         _ title: String, @ViewBuilder accessory: () -> Accessory, @ViewBuilder content: () -> Content
     ) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            HStack {
-                Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
-                Spacer()
-                accessory()
+        let heading = Text(title).font(.system(size: 12, weight: .semibold)).foregroundStyle(.secondary)
+        let beside = accessory()
+        return VStack(alignment: .leading, spacing: 7) {
+            // Under the title where the two don't fit next to each other.
+            ViewThatFits(in: .horizontal) {
+                HStack {
+                    heading
+                    Spacer()
+                    beside.fixedSize(horizontal: true, vertical: false)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    heading
+                    beside
+                }
             }
             .padding(.horizontal, 4)
             content()

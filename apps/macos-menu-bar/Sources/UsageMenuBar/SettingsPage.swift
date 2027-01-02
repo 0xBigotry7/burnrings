@@ -263,7 +263,8 @@ struct SettingsIssue: View {
     }
 }
 
-// A row of small buttons, one of which is chosen.
+// A row of small buttons, one of which is chosen. They move closer together
+// where they would otherwise run into each other.
 struct ChoiceStrip<Value: Hashable>: View {
     let options: [Value]
     let selected: Value
@@ -273,6 +274,13 @@ struct ChoiceStrip<Value: Hashable>: View {
     @State private var pointed: Value?
 
     var body: some View {
+        ViewThatFits(in: .horizontal) {
+            row(padding: 6)
+            row(padding: 3)
+        }
+    }
+
+    private func row(padding: CGFloat) -> some View {
         HStack(spacing: 0) {
             ForEach(options, id: \.self) { option in
                 let chosen = option == selected
@@ -281,7 +289,7 @@ struct ChoiceStrip<Value: Hashable>: View {
                         .lineLimit(1).fixedSize()
                         .fontWeight(chosen ? .semibold : .regular)
                         .foregroundStyle(chosen ? Color.primary : pointed == option ? Color.primary.opacity(0.85) : Color.secondary)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, padding)
                         .frame(minWidth: 24, minHeight: 22)
                         .background(RoundedRectangle(cornerRadius: 6).fill(Color.primary.opacity(chosen ? 0.16 : pointed == option ? 0.06 : 0)))
                         .contentShape(Rectangle())
