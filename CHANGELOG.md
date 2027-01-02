@@ -11,6 +11,11 @@ the version links below resolve once their tags are pushed.
 
 ## [Unreleased]
 
+### Fixed
+
+- In a narrow window the period buttons beside **Trend of what is left** no longer
+  run into each other. They move below the title, and closer together if need be.
+
 ## [1.6.0] - 2027-01-02
 
 ### Upgrading
