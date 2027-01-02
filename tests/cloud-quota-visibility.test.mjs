@@ -89,10 +89,12 @@ test('resets that are missing or too far away, and old or untrusted local cards,
     const rows = [...overlap, sample].map(row => ({ ...row, resetsAt }));
     assert.equal(remote(rows, { ...local, windows: [{ ...weekly, resetsAt }] }).length, 1);
   }
-  const unused = [...overlap, sample].map(row => ({ ...row, usedPercent: 0 }));
-  assert.equal(remote(unused, { ...local, windows: [{ ...weekly, usedPercent: 0 }] }).length, 1);
+  // A week that has not begun ends seven days after each reading, for everybody.
+  const unused = [...overlap, sample].map(row => ({ ...row, usedPercent: 0,
+    resetsAt: new Date((row.hourBucket + 7 * 24) * 3_600_000 + 42 * 60_000).toISOString() }));
+  assert.equal(remote(unused, { ...local, windows: [{ ...weekly, usedPercent: 0, resetsAt: unused.at(-1).resetsAt }] }).length, 1);
   for (const diff of [{state: 'error'}, {stale: true}, {isStale: true}, {historyOnly: true}, {updatedAt: null},
-    {updatedAt: new Date(now + 60_000).toISOString()}, {accountKey: 'extra'}, {accountSlot: 'local'},
+    {updatedAt: new Date(now + 60_000).toISOString()}, {accountSlot: 'local'},
     {sourceKind: 'remote_snapshot'}, {sourceKind: 'manual'}, {windows: []}]) {
     assert.equal(remote([...overlap, sample], { ...local, ...diff }).length, 1, JSON.stringify(diff));
   }

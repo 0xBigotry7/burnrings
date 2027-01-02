@@ -15,6 +15,10 @@ the version links below resolve once their tags are pushed.
 
 - In a narrow window the period buttons beside **Trend of what is left** no longer
   run into each other. They move below the title, and closer together if need be.
+- A plan that another computer uses too is one card also where it is an extra
+  account on this one. Only the default account was compared, so each further
+  account signed in on both had a second card. A plan not used yet this week is
+  recognized as well, once its week has begun.
 
 ## [1.6.0] - 2027-01-02
 
