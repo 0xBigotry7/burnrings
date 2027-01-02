@@ -6,6 +6,7 @@ import { normalizeClaudeCliUsage } from '../collector/claude-cli-usage.mjs';
 import { normalizeClaudeOAuthUsage } from '../collector/claude-oauth-usage.mjs';
 import { createCloudSyncClient, remoteQuotaProviders } from '../collector/cloud-sync.mjs';
 import { withGauges } from '../collector/gauge.mjs';
+import { createHistoryStore } from '../collector/history.mjs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -22,15 +23,27 @@ const row = (providerId, window, at, deviceId = other) => ({ deviceId, providerI
 const card = (id, windows, at, extra = {}) => ({ id, name: id, state: 'ready', sourceKind: 'oauth', source: 'fixture',
   updatedAt: iso(at), balance: null, tokenUsage: null, windows, ...extra });
 
-async function shown(t, providers, saved, at = now) {
+// Cards of a second account on this computer, signed in beside the default one.
+const second = cards => cards.map(own => ({ ...own, id: own.id + '--wk', accountKey: 'wk', accountNumber: 2 }));
+
+// `earlier` are cards that this computer showed before and kept in its history.
+async function shown(t, providers, saved, at = now, earlier = []) {
   const HOME = await mkdtemp(join(tmpdir(), 'shared-plan-'));
   t.after(() => rm(HOME, { recursive: true, force: true }));
+  if (earlier.length) {
+    const history = createHistoryStore(join(HOME, '.usage-hub', 'usage.db'));
+    for (const own of earlier) history.save([own], new Date(own.updatedAt));
+    history.close();
+  }
   const stateFile = join(HOME, 'cloud-sync.json');
   await writeFile(stateFile, JSON.stringify(saved));
   const before = structuredClone(providers);
   const client = createCloudSyncClient({ env: { HOME }, stateFile, now: () => at,
     fetchImpl: () => assert.fail('display must not use a network request') });
   const result = await client.withRemoteQuotas(providers, at, {});
+  // The chart has lines for the cards of the other computers, and for no others.
+  const remote = new Set(result.slice(providers.length).map(({ id }) => id));
+  for (const { providerId } of await client.remoteHistoryPoints(providers, at, {})) assert.ok(remote.has(providerId), providerId);
   assert.deepEqual(providers, before, 'readings are never changed in place');
   return result;
 }
@@ -149,6 +162,88 @@ test('a computer that changes its account gets its card back', async t => {
     { id: 'weekly', usedPercent: 0, resetsAt: null },
     { id: 'weekly', usedPercent: 2, resetsAt: iso(now + 7 * 24 * HOUR - 9 * MINUTE) },
   ]) assert.equal((await shown(t, mine, state([...shared, row('codex', window, now - 3 * MINUTE)]))).length, 2);
+
+  // Here it is this computer. Its new account has not begun its week when the
+  // other one's comes in, and that one began days ago.
+  const fresh = { id: 'weekly', usedPercent: 0, resetsAt: iso(now - MINUTE + 7 * 24 * HOUR) };
+  const before = card('codex', [{ ...week, usedPercent: 40 }], now - 3 * HOUR);
+  const theirs = row('codex', { ...week, usedPercent: 41 }, now - MINUTE / 2);
+  const changed = [card('codex', [fresh], now - MINUTE)];
+  assert.equal((await shown(t, changed, state([...rowsOf([before], now - 3 * HOUR, here), theirs]))).length, 2);
+  assert.equal((await shown(t, second(changed), state([theirs]), now, second([before]))).length, 2);
+  // One that began about when this computer looked can be the same.
+  const session = { id: 'five_hour', usedPercent: 12, resetsAt: iso(now + 4 * HOUR + 1_234) };
+  for (const [began, cards] of [[now - 5 * MINUTE, 1], [now - 3 * 24 * HOUR, 2]]) {
+    const window = { id: 'weekly', usedPercent: 1, resetsAt: iso(began + 7 * 24 * HOUR) };
+    const saved = state([session, window].map(w => row('codex', w, now)));
+    assert.equal((await shown(t, [card('codex', [session, fresh], now - MINUTE)], saved)).length, cards);
+  }
+});
+
+test('the plan of the other Mac can be an extra account on this one', async t => {
+  const weekly = usedPercent => ({ id: 'weekly', usedPercent, resetsAt: '2027-01-06T08:00:00Z' });
+  const mine = withGauges([card('claude', [weekly(71)], now - 10 * MINUTE), card('claude-fable', [weekly(5)], now - 10 * MINUTE),
+    ...second(claude(40, 30, 12, now - 10 * MINUTE))]);
+  const theirs = rowsOf(claude(43, 31, 13, now - 2 * MINUTE), now - 2 * MINUTE);
+  const tokens = { deviceId: other, utcDate: iso(now).slice(0, 10), source: 'claude', model: 'claude-opus-4-8',
+    sessionHash: 'f'.repeat(32), totalTokens: 1200, inputTokens: 1200, cachedTokens: 0, cacheWriteTokens: 0, outputTokens: 0, reasoningTokens: 0 };
+  const cards = await shown(t, mine, state(theirs, { cloudRows: [tokens], lastSyncAt: iso(now) }));
+  assert.deepEqual(cards.map(({ id }) => id), ['claude', 'claude-fable', 'claude--wk', 'claude-fable--wk']);
+  assert.deepEqual(cards.slice(0, 2), mine.slice(0, 2), 'the default account is another plan');
+  assert.deepEqual(cards[2].windows.map(w => w.usedPercent), [43, 31]);
+  assert.equal(cards[3].windows[0].usedPercent, 13, 'Fable goes where Claude goes');
+  assert.deepEqual(cards[2].gauge.pools[0].rings.map(ring => [ring.id, ring.usedPercent]),
+    [['weekly', 31], ['claude-fable--wk:weekly', 13], ['five_hour', 43]]);
+  assert.deepEqual(cards[2].tokenEstimates.map(e => [e.basis, e.periodId, e.totalTokens]),
+    [['synced_logs', 'today', 1200], ['synced_logs', 'rolling_7d', 1200]]);
+
+  // Fable is not read for that account here.
+  assert.deepEqual((await shown(t, mine.slice(0, 3), state(theirs))).map(({ id }) => id.replace(/[0-9a-f]{12}$/, '')),
+    ['claude', 'claude-fable', 'claude--wk', 'claude-fable--cloud']);
+  // An account that could not be read leaves the plan to the computer that did.
+  const failed = mine.map(own => own.accountKey ? { ...own, state: 'auth_error' } : own);
+  assert.equal((await shown(t, failed, state(theirs))).length, 6);
+  // Signed in twice here, the plan is the default account's.
+  const twice = claude(40, 30, 12, now - 10 * MINUTE);
+  const [first, , again] = await shown(t, [...twice, ...second(twice)], state(theirs));
+  assert.deepEqual([first, again].map(({ windows }) => windows[0].usedPercent), [43, 40]);
+});
+
+test('two accounts of this Mac on one schedule are told apart by their use', async t => {
+  const weekly = usedPercent => ({ id: 'weekly', usedPercent, resetsAt: iso((hour + 90) * HOUR + 9_321) });
+  const theirs = state([row('codex', weekly(41), now - 5 * MINUTE)]);
+  const shows = async (...used) => (await shown(t, [card('codex', [weekly(used[0])], now - MINUTE),
+    ...second([card('codex', [weekly(used[1])], now - MINUTE)])], theirs)).map(({ windows }) => windows[0].usedPercent);
+  assert.deepEqual(await shows(42, 10), [42, 10]);
+  assert.deepEqual(await shows(10, 42), [10, 42]);
+  assert.deepEqual(await shows(10, 20), [10, 20, 41], 'neither of them has used that much');
+});
+
+test('an extra account at rest is known by what this Mac read of it before', async t => {
+  // Codex's unused week ends in seven days at every reading.
+  const unused = at => card('codex', [{ id: 'weekly', usedPercent: 0, resetsAt: iso(at + 7 * 24 * HOUR) }], at);
+  const used = card('codex', [{ id: 'weekly', usedPercent: 64, resetsAt: iso((hour - 30) * HOUR + 9_321) }], now - 40 * HOUR);
+  const mine = second([unused(now - MINUTE)]);
+  const saved = state([...rowsOf([used], now - 40 * HOUR), ...rowsOf([unused(now - 9 * MINUTE)], now - 9 * MINUTE)]);
+  assert.equal((await shown(t, mine, saved)).length, 2, 'nothing yet to tell it by');
+  assert.equal((await shown(t, mine, saved, now, second([used]))).length, 1);
+  assert.equal((await shown(t, mine, saved, now, [used])).length, 2, 'that was the default account');
+});
+
+test('an unused week tells the account as soon as it has begun', async t => {
+  const count = async (id, mine, theirs = mine, before = []) => (await shown(t, [card(id, [mine], now - MINUTE)],
+    state([...before, row(id, theirs, now - 9 * MINUTE)]))).length;
+  for (const [id, windowId] of [['codex', 'weekly'], ['grok', 'weekly'], ['antigravity', 'gemini_weekly']]) {
+    const ends = time => ({ id: windowId, usedPercent: 0, resetsAt: iso(time) });
+    const week = ends((hour + 90) * HOUR + 9_321), next = ends((hour + 100) * HOUR + 9_321);
+    assert.equal(await count(id, week), 1);
+    assert.equal(await count(id, week, next), 2);
+    // This Mac has changed its account since that week began.
+    assert.equal(await count(id, week, next, [row(id, next, now - 30 * HOUR, here)]), 2);
+    // Until then it ends seven days after each reading, for everybody.
+    assert.equal(await count(id, ends(now + 7 * 24 * HOUR - 9 * MINUTE + 1_234)), 2);
+  }
+  assert.equal(await count('antigravity', { id: 'gemini_5h', usedPercent: 0, resetsAt: iso(now + 4 * HOUR + 1_234) }), 2);
 });
 
 test('a session in use on the other Mac joins the card, a finished one gives way', async t => {

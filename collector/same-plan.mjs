@@ -28,6 +28,12 @@ function span(windowId) {
   return match && (match[1] === 'weekly' ? 'week' : 'session');
 }
 
+// Before its first use a week can end "in seven days" at every reading. One
+// that ends an hour sooner than that has begun, used or not. Claude's schedule
+// stands from the start.
+const hasBegun = (owner, windowId, { used, reset, from }) => used > 0 || owner === 'claude' ||
+  (span(windowId) === 'week' && reset < from + LENGTH.week - HOUR);
+
 const near = (a, b, by = SAME_RESET) => Math.abs(a - b) <= by;
 // How far a time is from the nearest whole `step`.
 const off = (time, step) => Math.min(time % step, step - time % step);
@@ -78,24 +84,25 @@ function goesBack(readings, others, slack) {
   return readings.some(reading => reading.used > current.used + slack && isLater(current, reading));
 }
 
-function contradict(windowId, mine, theirs, now) {
+function contradict(owner, windowId, mine, theirs, now) {
   const own = last(mine), other = last(theirs);
   const kind = span(windowId);
-  const running = [own, other].filter(reading => isRunning(reading, now));
+  const running = [own, other].filter(reading => reading.reset > now && hasBegun(owner, windowId, reading));
   if (!running.length) return false;
   // Not a limit of that length, so nothing can be told from it.
   if (kind && running.some(({ reset }) => reset - now > LENGTH[kind] + 5 * MINUTE)) return true;
   // An account runs one cycle of a limit at a time.
   if (running.length === 2 && !near(own.reset, other.reset, kind ? SAME_RESET : DAY)) return true;
   const { reset } = running[0];
+  // A week that has not begun at one reading is not one that began before it.
+  const waiting = [own, other].find(reading => !running.includes(reading) && reading.reset > now);
+  if (kind === 'week' && waiting && reset < waiting.reset - HOUR) return true;
   return goesBack(sinceDrop(mine, reset, SLACK), theirs, SLACK) || goesBack(sinceDrop(theirs, reset, SLACK), mine, SLACK);
 }
 
 // Both computers have measured a cycle that only one account can have had.
 function shareCycle(owner, windowId, mine, theirs) {
-  // Before its first use a cycle can end "in seven days" at every reading.
-  // Claude's schedule stands whether it is used or not.
-  const measured = reading => Number.isFinite(reading.reset) && (reading.used > 0 || owner === 'claude');
+  const measured = reading => Number.isFinite(reading.reset) && hasBegun(owner, windowId, reading);
   const own = mine.filter(measured), other = theirs.filter(measured);
   if (span(windowId) === 'session') {
     // In five hours the minute means little. The second does.
@@ -162,7 +169,7 @@ export function samePlan(providerId, mine, theirs, now) {
     }
     // Use of a rolling limit falls and its reset moves all the time.
     if (span(windowId) === 'session' && ROLLING_SHORT_LIMITS.has(owner)) continue;
-    if (contradict(windowId, own, other, now)) return false;
+    if (contradict(owner, windowId, own, other, now)) return false;
     shared ||= shareCycle(owner, windowId, own, other) || shareProgress(own, other);
   }
   return shared;

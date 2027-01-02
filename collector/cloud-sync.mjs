@@ -537,7 +537,22 @@ export const readLocalRetainedLeagueRows = readPrimaryHistoryRows;
 
 // Read the same hourly samples for the live collector and offline inspector.
 // history.recent() is chart data: it downsamples across hours and omits resets.
-async function readLocalQuotaHourlyRows(env, now) {
+const readLocalQuotaHourlyRows = (env, now) =>
+  readHourlyReadings(env, now, `h.local_observation = h.captured_at AND instr(h.provider_id, '--') = 0`);
+
+// Extra accounts are not uploaded. Their readings only tell which of this
+// computer's cards another computer's reading belongs to, and get the form that
+// an upload gives to those of the default account: both are compared alike.
+// History marks as local only what may be uploaded, so these rows are without
+// that mark. The key says whose they are.
+async function readExtraAccounts(env, now, cardIds) {
+  const rows = await readHourlyReadings(env, now, `h.provider_id IN (${cardIds.map(() => '?').join()})`, cardIds);
+  return new Map([...Map.groupBy(rows, row => row.providerId)].map(([cardId, own]) => [cardId, sanitizeQuotaHourlyRows(
+    own.map(row => ({ ...row, providerId: splitAccountId(cardId).base, updatedAt: Date.parse(row.capturedAt) })), now, { byDevice: true },
+  )]));
+}
+
+async function readHourlyReadings(env, now, which, cardIds = []) {
   const dbPath = env?.USAGE_HUB_DB?.trim() || join(env?.HOME || homedir(), '.usage-hub', 'usage.db');
   if (!existsSync(dbPath)) return [];
   const { DatabaseSync } = await import('node:sqlite');
@@ -557,12 +572,11 @@ async function readLocalQuotaHourlyRows(env, now) {
                ) AS rowNumber
         FROM usage_history h
         LEFT JOIN balance_units u ON u.history_id = h.id AND u.captured_at = h.captured_at
-        WHERE h.local_observation = h.captured_at
-          AND instr(h.provider_id, '--') = 0
+        WHERE ${which}
           AND h.captured_at BETWEEN ? AND ?
       )
       SELECT * FROM hourly WHERE rowNumber = 1 ORDER BY capturedAt
-    `).all(new Date(now - QUOTA_HISTORY_HOURS * HOUR_MS).toISOString(), new Date(now).toISOString());
+    `).all(...cardIds, new Date(now - QUOTA_HISTORY_HOURS * HOUR_MS).toISOString(), new Date(now).toISOString());
   } finally {
     db.close();
   }
@@ -752,11 +766,11 @@ function quotaWindowMetadata(provider, id) {
   return { label: id === 'monthly' ? 'Monthly' : id, durationSeconds: null };
 }
 
-// This computer's readings of a source by window, the card's own last. Null if
-// the card cannot speak for the plan: one that failed or went stale, and an
-// extra, split, manual or imported account.
-function primaryReadings(card, recorded, now) {
-  if (card?.state !== 'ready' || card.stale || card.isStale || card.historyOnly || card.accountKey || card.accountSlot ||
+// This computer's readings of an account by window, the card's own last. Null
+// if the card cannot speak for the plan: one that failed or went stale, and a
+// split, manual or imported account.
+function accountReadings(card, recorded, now) {
+  if (card?.state !== 'ready' || card.stale || card.isStale || card.historyOnly || card.accountSlot ||
       ['remote_snapshot', 'manual'].includes(card.sourceKind) || !Array.isArray(card.windows)) return null;
   const readings = new Map(recorded);
   let live = false;
@@ -791,40 +805,53 @@ function readingTime(row, now) {
 
 // What the other computers read: a card for each plan of theirs, and for a
 // plan this computer reads itself, what they can add to its own card.
-function remoteProjection(state, allowed, now, local) {
+// `extras` has this computer's earlier readings of its extra accounts by card.
+// Those of its default accounts came back with the other computers'.
+function remoteProjection(state, allowed, now, local, extras = new Map()) {
   const devices = new Map((state.devices || []).map(device => [device?.id, device]));
-  const primary = new Map(local.map(card => [card.id, card]));
+  // A source's default account comes before the extra ones.
+  const accounts = Map.groupBy(local, card => splitAccountId(card.id).base);
   const samples = sanitizeQuotaHourlyRows(state.cloudQuotaHourly, now, { byDevice: true });
   const latest = new Map();
   const recorded = new Map();
+  const record = (key, row) => {
+    if ((row.windowId === 'balance' ? row.remainingValue : row.usedPercent) === null) return;
+    if (!recorded.has(key)) recorded.set(key, new Map());
+    const windows = recorded.get(key);
+    if (!windows.has(row.windowId)) windows.set(row.windowId, []);
+    windows.get(row.windowId).push(syncedReading(row, now));
+  };
+  for (const [cardId, rows] of extras) {
+    for (const row of rows) record(cardId + '|' + state.deviceId, row);
+  }
   for (const row of samples) {
     const { providerId, deviceId, hourBucket, windowId } = row;
     if (!deviceId || !allowed.has(providerId) || (deviceId !== state.deviceId && !devices.has(deviceId))) continue;
     const age = now - hourBucket * HOUR_MS;
     if (age < 0) continue;
     const key = providerId + '|' + deviceId;
-    if (primary.has(providerId) && (windowId === 'balance' ? row.remainingValue : row.usedPercent) !== null) {
-      if (!recorded.has(key)) recorded.set(key, new Map());
-      const windows = recorded.get(key);
-      if (!windows.has(windowId)) windows.set(windowId, []);
-      windows.get(windowId).push(syncedReading(row, now));
-    }
+    if (accounts.has(providerId)) record(key, row);
     if (deviceId === state.deviceId || age >= 24 * HOUR_MS) continue;
     if (!latest.has(key)) latest.set(key, new Map());
     latest.get(key).set(windowId, row);
   }
 
   const own = new Map();
-  const readings = id => {
-    if (!own.has(id)) own.set(id, primaryReadings(primary.get(id), recorded.get(id + '|' + state.deviceId), now));
-    return own.get(id);
+  const readings = card => {
+    if (!own.has(card.id)) own.set(card.id, accountReadings(card, recorded.get(card.id + '|' + state.deviceId), now));
+    return own.get(card.id);
   };
-  const isOwnPlan = (providerId, deviceId) => {
-    if (!readings(providerId)) return false;
+  // This computer's card of the plan that another one reads, if it has one.
+  const ownCard = (providerId, deviceId) => {
+    const cards = (accounts.get(providerId) ?? []).filter(readings);
     // Fable's limit is read through Claude's sign-in. It goes where that goes.
     const owner = accountOwner(providerId);
-    if (owner !== providerId && latest.has(owner + '|' + deviceId)) return isOwnPlan(owner, deviceId);
-    return samePlan(providerId, readings(providerId), recorded.get(providerId + '|' + deviceId) ?? new Map(), now);
+    if (owner !== providerId && latest.has(owner + '|' + deviceId)) {
+      const claude = ownCard(owner, deviceId);
+      return claude && cards.find(card => card.accountKey === claude.accountKey);
+    }
+    const theirs = recorded.get(providerId + '|' + deviceId) ?? new Map();
+    return cards.find(card => samePlan(providerId, readings(card), theirs, now));
   };
 
   const cards = new Map();
@@ -834,9 +861,10 @@ function remoteProjection(state, allowed, now, local) {
     const rows = [...windows.values()].filter(row => !row.resetsAt || Date.parse(row.resetsAt) > now);
     if (!rows.length) continue;
     const { providerId, deviceId } = rows[0];
-    if (isOwnPlan(providerId, deviceId)) {
-      if (!shared.has(providerId)) shared.set(providerId, { rows: new Map() });
-      const plan = shared.get(providerId);
+    const mine = ownCard(providerId, deviceId);
+    if (mine) {
+      if (!shared.has(mine.id)) shared.set(mine.id, { rows: new Map() });
+      const plan = shared.get(mine.id);
       holders.set(key, plan);
       for (const row of rows) {
         const known = plan.rows.get(row.windowId);
@@ -895,16 +923,17 @@ function byLength(windows) {
 // whichever of them took it. Their tokens stay a layer of their own: this
 // card's log counts and cost are this computer's.
 function withSharedReadings(card, plan, now) {
+  const { base: providerId } = splitAccountId(card.id);
   let seen = 0;
   const newer = (row, reading) => {
-    if (!row || !isNewer(card.id, row.windowId, ownReading(reading), syncedReading(row, now), now)) return false;
+    if (!row || !isNewer(providerId, row.windowId, ownReading(reading), syncedReading(row, now), now)) return false;
     seen = Math.max(seen, readingTime(row, now));
     return true;
   };
   let windows = card.windows.map(window => {
     const row = Number.isFinite(window?.usedPercent) ? plan.rows.get(window.id) : null;
     if (!newer(row, windowReading(card, window))) return window;
-    const { usedPercent, remaining, used, resetsAt, updatedAt } = remoteWindow(card.id, row, now);
+    const { usedPercent, remaining, used, resetsAt, updatedAt } = remoteWindow(providerId, row, now);
     return { ...window, usedPercent, remaining, used, resetsAt, updatedAt };
   });
   // A session in use there that this computer has not seen yet, or whose
@@ -913,7 +942,7 @@ function withSharedReadings(card, plan, now) {
   const added = [...plan.rows.values()].filter(row => row.windowId !== 'balance' && row.usedPercent > 0 &&
     Date.parse(row.resetsAt) > now && !known.has(row.windowId));
   if (added.length) {
-    windows = byLength([...windows, ...added.map(row => remoteWindow(card.id, row, now))]);
+    windows = byLength([...windows, ...added.map(row => remoteWindow(providerId, row, now))]);
     seen = Math.max(seen, ...added.map(row => readingTime(row, now)));
   }
   const row = plan.rows.get('balance');
@@ -929,8 +958,8 @@ function withSharedReadings(card, plan, now) {
 }
 
 // The local cards and the other computers', for display only.
-function withRemote(state, allowed, now, local, providers = local) {
-  const { cards, shared, holders } = remoteProjection(state, allowed, now, local);
+function withRemote(state, allowed, now, local, extras, providers = local) {
+  const { cards, shared, holders } = remoteProjection(state, allowed, now, local, extras);
   if (holders.size && Array.isArray(state.cloudRows) && state.cloudRows.length) {
     const range = cloudUsageRange(now);
     const recent = rows => (rows ?? []).filter(row => typeof row?.utcDate === 'string' && row.utcDate >= range.from);
@@ -945,8 +974,8 @@ function withRemote(state, allowed, now, local, providers = local) {
   return { own: changed ? withGauges(own) : providers, remote };
 }
 
-function remoteHistory(state, allowed, now, local) {
-  const { samples, cards } = remoteProjection(state, allowed, now, local);
+function remoteHistory(state, allowed, now, local, extras) {
+  const { samples, cards } = remoteProjection(state, allowed, now, local, extras);
   const points = [];
   for (const row of samples) {
     const card = cards.get(row.providerId + '|' + row.deviceId);
@@ -1345,8 +1374,18 @@ export function createCloudSyncClient({
       (state.expiresAt === null || state.expiresAt > now()) && canUseCloud() === true;
   }
 
-  // `project` gets the saved state, the enabled sources and the local cards
-  // that may stand for a plan of the other computers. Undefined without them.
+  // Earlier readings of the extra accounts whose source another computer has
+  // read within a day. Without them the cards' own readings have to do.
+  async function extraReadings(state, timestamp, local) {
+    const elsewhere = new Set(state.cloudQuotaHourly.filter(row => row?.deviceId !== state.deviceId &&
+      timestamp - row?.hourBucket * HOUR_MS < 24 * HOUR_MS).map(row => row.providerId));
+    const cardIds = local.filter(card => card.accountKey && elsewhere.has(splitAccountId(card.id).base)).map(card => card.id);
+    return cardIds.length ? readExtraAccounts(env, timestamp, cardIds).catch(() => undefined) : undefined;
+  }
+
+  // `project` gets the saved state, the enabled sources, the local cards that
+  // may stand for a plan of the other computers, and the earlier readings of
+  // the extra accounts among them. Undefined without them.
   async function remoteDisplay(providers, timestamp, desktop, project) {
     if (canUseCloud() !== true) return;
     const { signal } = permission;
@@ -1354,7 +1393,8 @@ export function createCloudSyncClient({
       const state = await load();
       if (!state.includeQuota || !canReadPull(state, signal)) return;
       const { allowed, quotas } = await enabledSources(env, desktop);
-      const result = project(state, allowed, timestamp, providers.filter(card => quotas.has(card.id)));
+      const local = providers.filter(card => quotas.has(splitAccountId(card.id).base));
+      const result = project(state, allowed, timestamp, local, await extraReadings(state, timestamp, local));
       return canReadPull(state, signal) ? result : undefined;
     } catch {
       // Unreadable settings must not suppress the local dashboard.
@@ -1744,7 +1784,7 @@ export function createCloudSyncClient({
 
     async withRemoteQuotas(providers, timestamp = now(), desktop) {
       const shown = await remoteDisplay(providers, timestamp, desktop,
-        (state, allowed, at, local) => withRemote(state, allowed, at, local, providers));
+        (state, allowed, at, local, extras) => withRemote(state, allowed, at, local, extras, providers));
       if (!shown) return providers;
       return shown.remote.length ? [...shown.own, ...shown.remote] : shown.own;
     },
