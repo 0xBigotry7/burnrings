@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { stat } from "node:fs/promises";
 import sources from "./desktop-sources.json" with { type: "json" };
+import { accountOwner } from "./accounts.mjs";
 import { sourceConfiguration } from "./desktop-preferences.mjs";
 import { wasDiscovered } from "./discovery.mjs";
-import { mayAskOpenCode } from "./providers/index.mjs";
+import { isCollected, isPinnedOff, mayAskOpenCode } from "./providers/index.mjs";
 import { agyEnvironment, clientEnvironment } from "./shared.mjs";
 import { findOpenCode } from "./tool-updates.mjs";
 
@@ -87,9 +88,14 @@ export async function describeSources(desktop, env = process.env, { ask = askVer
     }
     return inCall.get(path);
   };
+  // What the settings file names besides a source and the one it goes with.
+  const othersPinnedOff = id => sources.map(source => source.id)
+    .filter(other => ![id, accountOwner(id)].includes(other) && isPinnedOff(other, sourceEnv)).join();
   return Promise.all(sources.map(async (source) => {
-    const { mode, method, env: resolved, problem } = sourceConfiguration(source.id, desktop, sourceEnv);
-    const own = mode === "on" ? desktop?.sources?.[source.id]?.values ?? {} : {};
+    const { mode: chosen, method, env: resolved, problem } = sourceConfiguration(source.id, desktop, sourceEnv);
+    const own = chosen === "on" ? desktop?.sources?.[source.id]?.values ?? {} : {};
+    const pinnedOff = isPinnedOff(source.id, sourceEnv);
+    const mode = pinnedOff ? "off" : chosen;
     let executable = null;
     const fields = source.fields.map(({ key, kind }) => {
       const value = typeof resolved[key] === "string" ? resolved[key].trim() : "";
@@ -120,6 +126,9 @@ export async function describeSources(desktop, env = process.env, { ask = askVer
       ? await updates(source.id, executable, version, resolved)
       : null;
     // What the Sources page needs to explain why a source is off.
-    return { id: source.id, mode, fields, version, ...(update ? { update } : {}), ...(problem ? { problem } : {}) };
+    // One that the settings file names gets a line only if it would be read
+    // otherwise, not where its tool isn't even there.
+    return { id: source.id, mode, fields, version, ...(update ? { update } : {}), ...(problem ? { problem } : {}),
+      ...(pinnedOff ? { pinnedOff, found: isCollected(source.id, desktop, { ...sourceEnv, USAGE_HUB_DISABLE_PROVIDERS: othersPinnedOff(source.id) }) } : {}) };
   }));
 }

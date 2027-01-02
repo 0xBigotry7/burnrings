@@ -958,7 +958,11 @@ USAGE_HUB_DISABLE_PROVIDERS=claude npm run local
 ```
 
 The value is a comma-separated list of provider ids and can live in
-`~/.usage-hub/env`.
+`~/.usage-hub/env`. The collector reads that file again before each round, so a
+change there shows within about a minute.
+
+In the Mac app, **Sources** lists such a source as **Off in ~/.usage-hub/env** if
+it would be read otherwise. The switch there can't turn it on.
 
 With cloud sync, a source left out this way is still shown when the hosted
 dashboard holds a copy of it, this machine's own last upload included. To

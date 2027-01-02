@@ -11,6 +11,39 @@ final class SourcesModelTests: XCTestCase {
         XCTAssertEqual(SourceRecovery("error", "cli", cli: true), .checkAgain)
     }
 
+    func testASourceTheSettingsFileNamesHasALineOnlyIfItsToolIsHere() throws {
+        let source = SourceSetup(id: "kimi", name: "Kimi Code", method: "", help: "",
+                                 fields: [SourceField(key: "KIMI_CODE_API_KEY", label: "", kind: "secret")])
+        func status(_ more: String) throws -> SourceStatus {
+            try JSONDecoder().decode(SourceStatus.self, from: Data(#"{"id":"kimi","mode":"off","fields":[],"version":null\#(more)}"#.utf8))
+        }
+        func visible(_ status: SourceStatus, _ choice: ConnectionChoice? = nil) -> Bool {
+            SourcesPage.isInUse(source, choice: choice, status: status, logs: [], hasReading: false)
+        }
+        XCTAssertTrue(visible(try status(#","pinnedOff":true,"found":true"#)))
+        XCTAssertFalse(visible(try status(#","pinnedOff":true,"found":false"#)))
+        // An older collector does not say it.
+        let plain = try status("")
+        XCTAssertNil(plain.pinnedOff)
+        XCTAssertFalse(visible(plain))
+    }
+
+    func testTheNoteForAPinnedSourceSaysWhatToTakeOffTheList() {
+        func note(_ id: String, _ name: String, pinned: [String], found: Bool = true) -> String? {
+            pinnedOffNote(SourceSetup(id: id, name: name, method: "", help: "", fields: []), Dictionary(uniqueKeysWithValues: pinned.map {
+                ($0, SourceStatus(id: $0, mode: "off", fields: [], version: nil, pinnedOff: true, found: found))
+            }))
+        }
+        XCTAssertEqual(note("kimi", "Kimi Code", pinned: ["kimi"]), "USAGE_HUB_DISABLE_PROVIDERS in ~/.usage-hub/env keeps Kimi Code off, "
+            + "whatever is chosen here.\nTake “kimi” off that list, and it is read again within about a minute.")
+        XCTAssertNil(note("kimi", "Kimi Code", pinned: ["claude"]))
+        // Muse can have a line for its app alone. Nothing would be read then.
+        XCTAssertEqual(note("muse", "Muse", pinned: ["muse"], found: false)?.contains("Take"), false)
+        // Naming Claude stops Fable too, and only Claude is on that list.
+        XCTAssertEqual(note("claude-fable", "Claude Fable", pinned: ["claude", "claude-fable"])?.contains("that list"), false)
+        XCTAssertEqual(note("claude-fable", "Claude Fable", pinned: ["claude-fable"])?.contains("“claude-fable”"), true)
+    }
+
     func testLoginHelpPreservesTheSelectedAccountFolder() {
         for (id, key) in [("codex", "CODEX_HOME"), ("grok", "GROK_HOME"), ("claude", "CLAUDE_CONFIG_DIR")] {
             let folder = "/tmp/Profile B"
